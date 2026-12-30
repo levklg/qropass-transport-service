@@ -18,7 +18,7 @@ import org.springframework.jdbc.core.ConnectionCallback;
 import org.springframework.transaction.support.TransactionTemplate;
 
 /**
- * B-02/B-03: application-layer адаптер к существующему опубликованному Transport Catalog.
+ * B-02/B-03/B-04: application-layer адаптер к существующему опубликованному Transport Catalog.
  * Не является открытым API, контроллером, listener или автоматически активируемым бинoм.
  * Без TrustedScheduleAuthority вызов невозможен. Реальный источник/аутентификация отдельно.
  */
@@ -142,6 +142,12 @@ public final class SchedulePublicationApplicationService {
     }
 
     private void validate(PublishedSchedule e,TrustedScheduleAuthority.VerifiedScope scope) {
+        validateContent(e,scope);
+        if(e.claimedDigest()==null || !e.claimedDigest().equals(digest(e)))
+            throw new SecurityException("Неверный digest источника");
+    }
+
+    private void validateContent(PublishedSchedule e,TrustedScheduleAuthority.VerifiedScope scope) {
         if(e==null || !scope.tenantId().equals(e.claimedTenant())
                 || !scope.sourceNamespace().equals(e.claimedSource())
                 || !scope.carrierLegalEntityId().equals(e.claimedCarrier()))
@@ -163,8 +169,6 @@ public final class SchedulePublicationApplicationService {
                     || e.stopTimes().size()<2 || e.stopTimes().stream().anyMatch(t->t.occurrenceId()==null))
                 throw new SecurityException("Недопустимый ряд B-03");
         }
-        if(e.claimedDigest()==null || !e.claimedDigest().equals(digest(e)))
-            throw new SecurityException("Неверный digest источника");
     }
 
     /** Серверное каноническое вычисление не зависит от строкового digest в запросе. */
@@ -220,8 +224,11 @@ public final class SchedulePublicationApplicationService {
         Object[] latest=previous.isEmpty()?null:previous.get(0);
         if(latest!=null && e.sourceRevision()==(long)latest[1]) {
             if(!e.claimedDigest().equals(latest[2])) throw new SecurityException("Конфликт digest ревизии");
-            return jdbc.queryForObject("SELECT id,revision_id,source_digest FROM suburban_schedule_receipt WHERE revision_id=?",
-                (rs,n)->new Receipt(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getString(3)),latest[0]);
+            VerifiedRevision verified=verifyPersisted(scope,e.scheduleKey(),(UUID)latest[0],e.sourceRevision());
+            if(!e.claimedDigest().equals(verified.receipt().digest())
+                    || (e.stopTimes()==null)!=(verified.source().stopTimes()==null))
+                throw new SecurityException("Конфликт формата или digest ревизии");
+            return verified.receipt();
         }
         if(e.sourceRevision()!=(latest==null?1:((long)latest[1])+1))
             throw new SecurityException("Устаревшая или пропущенная ревизия");
@@ -285,39 +292,92 @@ public final class SchedulePublicationApplicationService {
         return new Receipt(receiptId,revisionId,e.claimedDigest());
     }
 
-    private SelectedTrip selectCurrent(TrustedScheduleAuthority.VerifiedScope scope,String key,
-            LocalDate date,UUID boarding,UUID alighting) {
-        List<Object[]> rows=jdbc.query("SELECT r.id,r.pattern_version_id,r.pattern_fingerprint,"+
-            "r.planned_carrier_id,r.source_digest,r.template_key,r.state,r.timezone,"+
-            "p.id,r.carrier_evidence_reference,p.source_digest FROM suburban_schedule_revision r LEFT JOIN suburban_schedule_receipt p ON p.revision_id=r.id " +
-            "WHERE r.tenant_id=? AND r.source_namespace=? AND r.schedule_key=? " +
-            "ORDER BY r.source_revision DESC LIMIT 1",
-            (rs,n)->new Object[]{rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),
-                rs.getString(3),rs.getObject(4,UUID.class),rs.getString(5),rs.getString(6),
-                rs.getString(7),rs.getString(8),rs.getObject(9,UUID.class),rs.getString(10),rs.getString(11)},
-            scope.tenantId(),scope.sourceNamespace(),key);
-        if(rows.size()!=1 || !"PUBLISHED".equals(rows.get(0)[6])
-                || !scope.carrierLegalEntityId().equals(rows.get(0)[3]))
-            throw new SecurityException("Действующий рейс не опубликован");
-        Object[] r=rows.get(0);
-        if(r[8]==null || !Objects.equals(r[4],r[10]) || !"Europe/Prague".equals(r[7])
-                || r[9]==null || ((String)r[9]).isBlank())
+    /** Поля канонического заголовка читаются только из сохранённой ревизии. */
+    private record PersistedHeader(UUID tenant,String source,UUID carrier,String key,long revision,
+            String digest,UUID version,String fingerprint,String template,LocalDate from,LocalDate until,
+            String timezone,String state,String carrierEvidence) {
+        PublishedSchedule modern(List<StopTime> times) {
+            return new PublishedSchedule(tenant,source,carrier,key,revision,digest,version,fingerprint,
+                template,from,until,timezone,state,times);
+        }
+        PublishedSchedule legacy(List<StopTime> times) {
+            return new PublishedSchedule(tenant,source,carrier,key,revision,digest,version,fingerprint,
+                template,from,until,timezone,state,times.get(0).occurrenceId(),times.get(1).occurrenceId(),
+                times.get(0).departure(),times.get(1).arrival());
+        }
+    }
+
+    private record VerifiedRevision(PublishedSchedule source,Receipt receipt,String carrierEvidence,
+            List<CatalogStop> catalog,List<StopTime> times) {}
+
+    /** Проверяет согласованность полного сохранённого снимка и receipt; не аутентифицирует источник. */
+    private VerifiedRevision verifyPersisted(TrustedScheduleAuthority.VerifiedScope scope,String key,
+            UUID revisionId,long expectedRevision) {
+        List<PersistedHeader> rows=jdbc.query("SELECT tenant_id,source_namespace,planned_carrier_id,"+
+            "schedule_key,source_revision,source_digest,pattern_version_id,pattern_fingerprint,template_key,"+
+            "valid_from,valid_until,timezone,state,carrier_evidence_reference FROM suburban_schedule_revision WHERE id=?",
+            (rs,n)->new PersistedHeader(rs.getObject(1,UUID.class),rs.getString(2),rs.getObject(3,UUID.class),
+                rs.getString(4),rs.getLong(5),rs.getString(6),rs.getObject(7,UUID.class),rs.getString(8),
+                rs.getString(9),rs.getObject(10,LocalDate.class),rs.getObject(11,LocalDate.class),
+                rs.getString(12),rs.getString(13),rs.getString(14)),revisionId);
+        if(rows.size()!=1) throw new SecurityException("Ревизия расписания не доказана");
+        PersistedHeader h=rows.get(0);
+        if(!key.equals(h.key()) || expectedRevision!=h.revision()
+                || h.digest()==null || !h.digest().matches("sha256:[0-9a-f]{64}")
+                || h.carrierEvidence()==null || h.carrierEvidence().isBlank())
+            throw new SecurityException("Недопустимый сохранённый заголовок");
+        List<Receipt> receipts=jdbc.query("SELECT id,revision_id,source_digest FROM suburban_schedule_receipt WHERE revision_id=?",
+            (rs,n)->new Receipt(rs.getObject(1,UUID.class),rs.getObject(2,UUID.class),rs.getString(3)),revisionId);
+        if(receipts.size()!=1 || receipts.get(0).receiptId()==null
+                || !revisionId.equals(receipts.get(0).revisionId()) || !h.digest().equals(receipts.get(0).digest()))
             throw new SecurityException("Квитанция не доказана");
-        Boolean applicable=jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM suburban_schedule_revision " +
-            "WHERE id=? AND valid_from<=? AND valid_until>?)",Boolean.class,r[0],date,date);
-        if(!Boolean.TRUE.equals(applicable)) throw new SecurityException("Дата не входит в расписание");
-        List<CatalogStop> catalog=catalogStops((UUID)r[1]);
-        List<StopTime> times=jdbc.query("SELECT occurrence_id,sequence_number,arrival_time,departure_time,day_offset " +
+        List<StopTime> times=jdbc.query("SELECT occurrence_id,sequence_number,arrival_time,departure_time,day_offset "+
             "FROM suburban_schedule_stop WHERE revision_id=? ORDER BY sequence_number",
             (rs,n)-> {
                 if(rs.getInt(2)!=n+1 || rs.getInt(5)!=0)
                     throw new SecurityException("Неподдерживаемый ряд времени");
                 return new StopTime(rs.getObject(1,UUID.class),rs.getObject(3,LocalTime.class),
                     rs.getObject(4,LocalTime.class));
-            },r[0]);
+            },revisionId);
+        PublishedSchedule modern=h.modern(times);
+        validateContent(modern,scope);
+        List<CatalogStop> catalog=catalogStops(h.version());
         validateStops(catalog,times);
-        String computed=jdbc.queryForObject("SELECT transport_canonical_fingerprint(?)",String.class,r[1]);
-        if(!Objects.equals(r[2],computed)) throw new SecurityException("Fingerprint каталога изменён");
+        Boolean published=jdbc.queryForObject("SELECT EXISTS(SELECT 1 FROM route_pattern_version "+
+            "WHERE id=? AND status='PUBLISHED' AND legal_entity_id=? AND content_fingerprint=?)",
+            Boolean.class,h.version(),h.carrier(),h.fingerprint());
+        String computed=jdbc.queryForObject("SELECT transport_canonical_fingerprint(?)",String.class,h.version());
+        if(!Boolean.TRUE.equals(published) || !h.fingerprint().equals(computed))
+            throw new SecurityException("Fingerprint каталога изменён");
+
+        // Формат не хранится в V3: проверяем обе допустимые канонические формы без эвристики по числу остановок.
+        boolean modernMatch=h.digest().equals(digest(modern));
+        PublishedSchedule legacy=null;
+        if(catalog.size()==2 && catalog.get(0).pickup() && catalog.get(1).dropoff()) {
+            legacy=h.legacy(times);
+            validateContent(legacy,scope);
+        }
+        boolean legacyMatch=legacy!=null && h.digest().equals(digest(legacy));
+        if(modernMatch==legacyMatch)
+            throw new SecurityException("Сохранённое содержимое не соответствует единственному digest");
+        return new VerifiedRevision(modernMatch?modern:legacy,receipts.get(0),h.carrierEvidence(),catalog,times);
+    }
+
+    private SelectedTrip selectCurrent(TrustedScheduleAuthority.VerifiedScope scope,String key,
+            LocalDate date,UUID boarding,UUID alighting) {
+        List<Object[]> rows=jdbc.query("SELECT id,source_revision FROM suburban_schedule_revision "+
+            "WHERE tenant_id=? AND source_namespace=? AND schedule_key=? "+
+            "ORDER BY source_revision DESC LIMIT 1",
+            (rs,n)->new Object[]{rs.getObject(1,UUID.class),rs.getLong(2)},
+            scope.tenantId(),scope.sourceNamespace(),key);
+        if(rows.size()!=1) throw new SecurityException("Действующий рейс не опубликован");
+        VerifiedRevision verified=verifyPersisted(scope,key,(UUID)rows.get(0)[0],(long)rows.get(0)[1]);
+        PublishedSchedule e=verified.source();
+        if(!"PUBLISHED".equals(e.state())) throw new SecurityException("Действующий рейс не опубликован");
+        if(date.isBefore(e.validFrom()) || !date.isBefore(e.validUntil()))
+            throw new SecurityException("Дата не входит в расписание");
+        List<CatalogStop> catalog=verified.catalog();
+        List<StopTime> times=verified.times();
         int boardIndex=-1,alightIndex=-1;
         for(int i=0;i<catalog.size();i++) {
             if(boarding.equals(catalog.get(i).occurrenceId())) boardIndex=i;
@@ -327,10 +387,11 @@ public final class SchedulePublicationApplicationService {
                 || !catalog.get(alightIndex).dropoff())
             throw new SecurityException("Участок не доказан");
         long distance=catalog.get(alightIndex).meters()-catalog.get(boardIndex).meters();
-        UUID tripId=UUID.nameUUIDFromBytes(("QRP-B02-DATED|"+r[0]+"|"+r[5]+"|"+date)
+        Receipt receipt=verified.receipt();
+        UUID tripId=UUID.nameUUIDFromBytes(("QRP-B02-DATED|"+receipt.revisionId()+"|"+e.templateKey()+"|"+date)
             .getBytes(StandardCharsets.UTF_8));
-        return new SelectedTrip(tripId,(UUID)r[0],(UUID)r[8],(UUID)r[1],(String)r[2],
-            (UUID)r[3],(String)r[9],(String)r[4],boarding,alighting,date,
-            times.get(boardIndex).departure(),times.get(alightIndex).arrival(),distance,(String)r[7]);
+        return new SelectedTrip(tripId,receipt.revisionId(),receipt.receiptId(),e.patternVersionId(),e.patternFingerprint(),
+            e.claimedCarrier(),verified.carrierEvidence(),receipt.digest(),boarding,alighting,date,
+            times.get(boardIndex).departure(),times.get(alightIndex).arrival(),distance,e.timezone());
     }
 }

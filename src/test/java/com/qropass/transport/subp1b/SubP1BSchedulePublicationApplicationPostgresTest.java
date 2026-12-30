@@ -4,6 +4,7 @@ import com.qropass.transport.schedulepublication.SchedulePublicationApplicationS
 import com.qropass.transport.schedulepublication.SchedulePublicationApplicationService.PublishedSchedule;
 import com.qropass.transport.schedulepublication.SchedulePublicationApplicationService.StopTime;
 import com.qropass.transport.schedulepublication.SchedulePublicationApplicationService.SelectedTrip;
+import com.qropass.transport.schedulepublication.SchedulePublicationApplicationService.Receipt;
 import com.qropass.transport.schedulepublication.TrustedScheduleAuthority;
 import com.qropass.transport.service.TransportPublicationService;
 import java.nio.charset.StandardCharsets;
@@ -182,6 +183,7 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
         assertThrows(SecurityException.class,()->service.publish(first));
         var cancelled=service.publish(schedule("schedule-01",3,"CANCELLED",fingerprint,tenant,carrier,boarding));
         assertNotEquals(newer.receiptId(),cancelled.receiptId());
+        assertEquals(cancelled,service.publish(schedule("schedule-01",3,"CANCELLED",fingerprint,tenant,carrier,boarding)));
         assertThrows(SecurityException.class,()->service.select("schedule-01",DATE,boarding,alighting));
         assertEquals(3,count("suburban_schedule_revision"));
         assertEquals(3,count("suburban_schedule_receipt"));
@@ -190,6 +192,7 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
         assertThrows(org.springframework.dao.DataAccessException.class,()->jdbc.update(
             "UPDATE suburban_schedule_revision SET state='CANCELLED' WHERE id=?",receipt.revisionId()));
         multiStopScenario(service);
+        persistedTwoStopScenarios(service,fingerprint);
     }
 
     private void assertLegacyDigest() {
@@ -371,5 +374,100 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
         jdbc.update("INSERT INTO suburban_schedule_receipt(id,revision_id,source_digest) VALUES(?,?,?)",
             UUID.randomUUID(),partial,receipt.digest());
         assertThrows(SecurityException.class,()->service.select("partial-read",DATE,a,d));
+
+        // B04-C03/C06: корректная старая ревизия не должна скрывать повреждённую последнюю.
+        var good=multi("b04-multi-time",1,"PUBLISHED",v,fp,times);
+        var original=service.publish(good);
+        assertEquals(original,service.publish(good));
+        assertSegment(service.select(good.scheduleKey(),DATE,a,d),a,d,LocalTime.of(8,0),LocalTime.of(8,23),12000);
+        var latest=multi(good.scheduleKey(),2,"PUBLISHED",v,fp,times);
+        // Изменено только промежуточное время, даже границы A→D от этого не меняются.
+        var changedIntermediate=new ArrayList<>(times);
+        changedIntermediate.set(1,new StopTime(b,LocalTime.of(8,5),LocalTime.of(8,7)));
+        var control=multi("b04-multi-control",1,"PUBLISHED",v,fp,changedIntermediate);
+        var controlReceipt=insertStored(control,changedIntermediate,control.templateKey(),control.claimedDigest(),null);
+        assertEquals(controlReceipt,service.publish(control));
+        assertSegment(service.select(control.scheduleKey(),DATE,b,c),b,c,LocalTime.of(8,7),LocalTime.of(8,15),5500);
+        insertStored(latest,changedIntermediate,latest.templateKey(),latest.claimedDigest(),original.revisionId());
+        assertStoredDenial(service,latest,a,d,"Сохранённое содержимое не соответствует единственному digest");
+        assertStoredDenial(service,latest,b,c,"Сохранённое содержимое не соответствует единственному digest");
+        assertEquals(original.digest(),jdbc.queryForObject(
+            "SELECT source_digest FROM suburban_schedule_receipt WHERE id=?",String.class,original.receiptId()));
+    }
+
+    /** Синтетическая запись полного снимка без изменения триггеров/привилегий и без алгоритма digest в тесте. */
+    private Receipt insertStored(PublishedSchedule request,List<StopTime> storedTimes,String storedTemplate,
+                                 String receiptDigest,UUID predecessor) {
+        UUID revisionId=UUID.randomUUID();
+        jdbc.update("INSERT INTO suburban_schedule_revision(id,tenant_id,source_namespace,schedule_key,"+
+            "source_revision,source_digest,pattern_version_id,pattern_fingerprint,planned_carrier_id,"+
+            "carrier_evidence_reference,template_key,valid_from,valid_until,timezone,state,predecessor_id) "+
+            "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            revisionId,request.claimedTenant(),request.claimedSource(),request.scheduleKey(),request.sourceRevision(),
+            request.claimedDigest(),request.patternVersionId(),request.patternFingerprint(),request.claimedCarrier(),
+            "SYNTHETIC-EVIDENCE",storedTemplate,request.validFrom(),request.validUntil(),request.timezone(),
+            request.state(),predecessor);
+        for(int i=0;i<storedTimes.size();i++) {
+            StopTime t=storedTimes.get(i);
+            jdbc.update("INSERT INTO suburban_schedule_stop(revision_id,occurrence_id,sequence_number,arrival_time,departure_time) "+
+                "VALUES(?,?,?,?,?)",revisionId,t.occurrenceId(),i+1,t.arrival(),t.departure());
+        }
+        UUID receiptId=null;
+        if(receiptDigest!=null) {
+            receiptId=UUID.randomUUID();
+            jdbc.update("INSERT INTO suburban_schedule_receipt(id,revision_id,source_digest) VALUES(?,?,?)",
+                receiptId,revisionId,receiptDigest);
+        }
+        return new Receipt(receiptId,revisionId,receiptDigest);
+    }
+
+    private List<Long> storedCounts() {
+        return List.of(count("suburban_schedule_revision"),count("suburban_schedule_stop"),count("suburban_schedule_receipt"));
+    }
+
+    private void assertStoredDenial(SchedulePublicationApplicationService service,PublishedSchedule original,
+                                    UUID from,UUID to,String expectedReason) {
+        var before=storedCounts();
+        // Запрос retry подписан штатным digest(e), отказ должен быть именно при проверке хранения.
+        assertEquals(expectedReason,assertThrows(SecurityException.class,
+            ()->service.select(original.scheduleKey(),DATE,from,to)).getMessage());
+        assertEquals(before,storedCounts());
+        assertEquals(expectedReason,assertThrows(SecurityException.class,
+            ()->service.publish(original)).getMessage());
+        assertEquals(before,storedCounts());
+    }
+
+    private void persistedTwoStopScenarios(SchedulePublicationApplicationService service,String fp) {
+        List<StopTime> times=List.of(new StopTime(boarding,null,LocalTime.of(8,0)),
+            new StopTime(alighting,LocalTime.of(8,12),null));
+
+        // B04-C02: две остановки также могут иметь канонический формат B-03.
+        var modern=multi("b04-modern-two",1,"PUBLISHED",version,fp,times);
+        var modernReceipt=service.publish(modern);
+        assertEquals(modernReceipt,service.publish(modern));
+        var selected=service.select(modern.scheduleKey(),DATE,boarding,alighting);
+        assertSegment(selected,boarding,alighting,LocalTime.of(8,0),LocalTime.of(8,12),1500);
+        assertEquals(modernReceipt.receiptId(),selected.receiptId());
+        assertEquals(modern.claimedDigest(),selected.sourceDigest());
+
+        // B04-C03: полная legacy-форма, изменён только допустимый arrival.
+        var legacy=schedule("b04-legacy-time",1,"PUBLISHED",fp,tenant,carrier,boarding);
+        var changedTimes=List.of(times.get(0),new StopTime(alighting,LocalTime.of(8,13),null));
+        insertStored(legacy,changedTimes,legacy.templateKey(),legacy.claimedDigest(),null);
+        assertStoredDenial(service,legacy,boarding,alighting,"Сохранённое содержимое не соответствует единственному digest");
+
+        // B04-C04: дата, scope, ключ и все времена допустимы, изменён один канонический header.
+        var header=multi("b04-header",1,"PUBLISHED",version,fp,times);
+        insertStored(header,times,"alternate-template",header.claimedDigest(),null);
+        assertStoredDenial(service,header,boarding,alighting,"Сохранённое содержимое не соответствует единственному digest");
+
+        // B04-C05: канонически верный полный ряд, но receipt отсутствует или digest receipt отличается.
+        var missing=multi("b04-no-receipt",1,"PUBLISHED",version,fp,times);
+        insertStored(missing,times,missing.templateKey(),null,null);
+        assertStoredDenial(service,missing,boarding,alighting,"Квитанция не доказана");
+        var wrong=multi("b04-receipt-mismatch",1,"PUBLISHED",version,fp,times);
+        insertStored(wrong,times,wrong.templateKey(),modern.claimedDigest(),null);
+        assertNotEquals(wrong.claimedDigest(),modern.claimedDigest());
+        assertStoredDenial(service,wrong,boarding,alighting,"Квитанция не доказана");
     }
 }

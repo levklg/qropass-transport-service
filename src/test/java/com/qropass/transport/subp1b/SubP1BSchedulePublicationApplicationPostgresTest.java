@@ -2,6 +2,8 @@ package com.qropass.transport.subp1b;
 
 import com.qropass.transport.schedulepublication.SchedulePublicationApplicationService;
 import com.qropass.transport.schedulepublication.SchedulePublicationApplicationService.PublishedSchedule;
+import com.qropass.transport.schedulepublication.SchedulePublicationApplicationService.StopTime;
+import com.qropass.transport.schedulepublication.SchedulePublicationApplicationService.SelectedTrip;
 import com.qropass.transport.schedulepublication.TrustedScheduleAuthority;
 import com.qropass.transport.service.TransportPublicationService;
 import java.nio.charset.StandardCharsets;
@@ -9,6 +11,8 @@ import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.Instant;
 import java.util.UUID;
+import java.util.List;
+import java.util.ArrayList;
 import org.junit.jupiter.api.Test;
 import org.springframework.beans.factory.annotation.Autowired;
 import org.springframework.boot.test.context.SpringBootTest;
@@ -87,6 +91,7 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
     private long count(String table) { return jdbc.queryForObject("SELECT count(*) FROM "+table,Long.class); }
 
     @Test void b02ToB07TrustedApplicationAndImmutablePublication() throws Exception {
+        assertLegacyDigest();
         seedCatalog();
         // Публикуем existing Transport Catalog Service, не повторяем его алгоритм в тесте.
         String fingerprint=existingPublisher.publish(version);
@@ -102,6 +107,16 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
 
         // B03: retry идемпотентен; stale/conflicting digest отвергнуты.
         assertEquals(receipt,service.publish(first));
+        var newFormatUnsigned=new PublishedSchedule(tenant,SOURCE,carrier,first.scheduleKey(),1,null,
+            version,fingerprint,first.templateKey(),first.validFrom(),first.validUntil(),first.timezone(),
+            first.state(),List.of(new StopTime(boarding,null,first.departure()),
+                new StopTime(alighting,first.arrival(),null)));
+        var newFormat=new PublishedSchedule(tenant,SOURCE,carrier,first.scheduleKey(),1,
+            SchedulePublicationApplicationService.digest(newFormatUnsigned),version,fingerprint,
+            first.templateKey(),first.validFrom(),first.validUntil(),first.timezone(),first.state(),
+            newFormatUnsigned.stopTimes());
+        assertNotEquals(first.claimedDigest(),newFormat.claimedDigest());
+        assertThrows(SecurityException.class,()->service.publish(newFormat));
         var altered=new PublishedSchedule(first.claimedTenant(),first.claimedSource(),first.claimedCarrier(),
             first.scheduleKey(),first.sourceRevision(),"sha256:"+"f".repeat(64),
             first.patternVersionId(),first.patternFingerprint(),first.templateKey(),first.validFrom(),
@@ -143,6 +158,8 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
         assertEquals(fingerprint,trip.fingerprint());
         assertEquals("SYNTHETIC-EVIDENCE",trip.carrierEvidence());
         assertEquals(1500L,trip.distanceMeters());
+        assertEquals("Europe/Prague",trip.timezone());
+        assertEquals(LocalTime.of(8,12),trip.arrival());
         assertEquals(LocalTime.of(8,0),trip.departure());
         assertThrows(SecurityException.class,()->service.select("schedule-01",DATE,alighting,boarding));
         assertThrows(SecurityException.class,()->service.select("schedule-01",DATE,boarding,UUID.randomUUID()));
@@ -172,5 +189,187 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
             "SELECT id FROM suburban_schedule_receipt WHERE revision_id=?",UUID.class,receipt.revisionId()));
         assertThrows(org.springframework.dao.DataAccessException.class,()->jdbc.update(
             "UPDATE suburban_schedule_revision SET state='CANCELLED' WHERE id=?",receipt.revisionId()));
+        multiStopScenario(service);
+    }
+
+    private void assertLegacyDigest() {
+        var fixed=new PublishedSchedule(UUID.fromString("00000000-0000-0000-0000-000000000001"),
+            SOURCE,UUID.fromString("00000000-0000-0000-0000-000000000002"),"legacy",1,null,
+            UUID.fromString("00000000-0000-0000-0000-000000000003"),"sha256:"+"0".repeat(64),
+            "directed-01",DATE.minusDays(1),DATE.plusDays(2),"Europe/Prague","PUBLISHED",
+            UUID.fromString("00000000-0000-0000-0000-000000000004"),
+            UUID.fromString("00000000-0000-0000-0000-000000000005"),
+            LocalTime.of(8,0),LocalTime.of(8,12));
+        assertEquals("sha256:15e59708b6d8c635adddd3e7e397d06e06cddb7f84f47d06de2b8cced90db9fb",
+            SchedulePublicationApplicationService.digest(fixed));
+    }
+
+    private UUID seedMultiCatalog(List<UUID> occurrences,boolean missingDistance) {
+        UUID v=UUID.randomUUID();
+        // Отдельная версия того же направленного pattern, не изменение опубликованной B-02.
+        jdbc.update("INSERT INTO route_pattern_version(id,pattern_id,legal_entity_id,version_number,status,effective_from) " +
+            "VALUES (?,?,?,?,'DRAFT',?)",v,pattern,carrier,missingDistance?3:2,
+            java.sql.Timestamp.from(Instant.parse("2027-01-01T00:00:00Z")));
+        long[] meters={0,3000,8500,12000};
+        UUID repeatedStop=UUID.randomUUID();
+        jdbc.update("INSERT INTO stop(id,canonical_name) VALUES(?,'SYNTH-LOOP')",repeatedStop);
+        for(int i=0;i<occurrences.size();i++) {
+            // A и C имеют общий stopId, но разные occurrence IDs и позиции.
+            UUID stop=(i==0 || i==2)?repeatedStop:UUID.randomUUID();
+            if(i==1 || i==3)
+                jdbc.update("INSERT INTO stop(id,canonical_name) VALUES(?,'SYNTH-MULTI')",stop);
+            jdbc.update("INSERT INTO stop_occurrence(id,pattern_version_id,stop_id,sequence_number,"+
+                "pickup_allowed,dropoff_allowed,distance_meters) VALUES(?,?,?,?,?,?,?)",
+                occurrences.get(i),v,stop,i+1,i<2,i>=2,missingDistance && i==2?null:meters[i]);
+        }
+        return v;
+    }
+
+    private PublishedSchedule multi(String key,long revision,String state,UUID v,String fp,List<StopTime> times) {
+        var unsigned=new PublishedSchedule(tenant,SOURCE,carrier,key,revision,null,v,fp,"multi-01",
+            DATE.minusDays(1),DATE.plusDays(2),"Europe/Prague",state,times);
+        return new PublishedSchedule(tenant,SOURCE,carrier,key,revision,
+            SchedulePublicationApplicationService.digest(unsigned),v,fp,"multi-01",
+            DATE.minusDays(1),DATE.plusDays(2),"Europe/Prague",state,times);
+    }
+
+    private static void assertSegment(SelectedTrip trip,UUID from,UUID to,LocalTime departure,
+                                      LocalTime arrival,long meters) {
+        assertEquals(from,trip.boarding());
+        assertEquals(to,trip.alighting());
+        assertEquals(departure,trip.departure());
+        assertEquals(arrival,trip.arrival());
+        assertEquals(meters,trip.distanceMeters());
+        assertEquals(DATE,trip.serviceDate());
+        assertEquals("Europe/Prague",trip.timezone());
+    }
+
+    private void multiStopScenario(SchedulePublicationApplicationService service) {
+        UUID a=UUID.randomUUID(),b=UUID.randomUUID(),c=UUID.randomUUID(),d=UUID.randomUUID();
+        UUID v=seedMultiCatalog(List.of(a,b,c,d),false);
+        String fp=existingPublisher.publish(v);
+        List<StopTime> times=List.of(new StopTime(a,null,LocalTime.of(8,0)),
+            new StopTime(b,LocalTime.of(8,5),LocalTime.of(8,6)),
+            new StopTime(c,LocalTime.of(8,15),LocalTime.of(8,16)),
+            new StopTime(d,LocalTime.of(8,23),null));
+        var first=multi("multi",1,"PUBLISHED",v,fp,times);
+        long revisions=count("suburban_schedule_revision");
+        long stops=count("suburban_schedule_stop");
+        long receipts=count("suburban_schedule_receipt");
+
+        // Полный ряд обязателен, включая вхождения с ограничениями посадки/высадки.
+        var missing=List.of(times.get(0),times.get(1),times.get(3));
+        var duplicate=List.of(times.get(0),times.get(1),
+            new StopTime(b,LocalTime.of(8,15),LocalTime.of(8,16)),times.get(3));
+        var foreign=List.of(times.get(0),times.get(1),
+            new StopTime(boarding,LocalTime.of(8,15),LocalTime.of(8,16)),times.get(3));
+        var unordered=List.of(times.get(0),times.get(2),times.get(1),times.get(3));
+        var missingTime=List.of(times.get(0),new StopTime(b,null,LocalTime.of(8,6)),times.get(2),times.get(3));
+        var reversedTime=List.of(times.get(0),new StopTime(b,LocalTime.of(8,5),LocalTime.of(8,4)),times.get(2),times.get(3));
+        var reversedBetween=List.of(times.get(0),new StopTime(b,LocalTime.of(7,59),LocalTime.of(8,6)),times.get(2),times.get(3));
+        for(var bad:List.of(missing,duplicate,foreign,unordered,missingTime,reversedTime,reversedBetween)) {
+            var request=multi("multi",1,"PUBLISHED",v,fp,bad);
+            assertNotEquals(first.claimedDigest(),request.claimedDigest());
+            assertThrows(SecurityException.class,()->service.publish(request));
+        }
+        assertEquals(revisions,count("suburban_schedule_revision"));
+        assertEquals(stops,count("suburban_schedule_stop"));
+        assertEquals(receipts,count("suburban_schedule_receipt"));
+
+        UUID incomplete=seedMultiCatalog(List.of(UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID(),UUID.randomUUID()),true);
+        String incompleteFp=existingPublisher.publish(incomplete);
+        List<UUID> incompleteIds=jdbc.query("SELECT id FROM stop_occurrence WHERE pattern_version_id=? ORDER BY sequence_number",
+            (rs,n)->rs.getObject(1,UUID.class),incomplete);
+        List<StopTime> incompleteTimes=new ArrayList<>();
+        for(int i=0;i<times.size();i++)
+            incompleteTimes.add(new StopTime(incompleteIds.get(i),times.get(i).arrival(),times.get(i).departure()));
+        assertThrows(SecurityException.class,()->service.publish(
+            multi("incomplete",1,"PUBLISHED",incomplete,incompleteFp,incompleteTimes)));
+        assertEquals(revisions,count("suburban_schedule_revision"));
+
+        var receipt=service.publish(first);
+        assertEquals(receipt,service.publish(first));
+        assertEquals(revisions+1,count("suburban_schedule_revision"));
+        assertEquals(stops+4,count("suburban_schedule_stop"));
+        assertEquals(receipts+1,count("suburban_schedule_receipt"));
+        var changed=new ArrayList<>(times);
+        changed.set(1,new StopTime(b,LocalTime.of(8,5),LocalTime.of(8,7)));
+        var conflict=multi("multi",1,"PUBLISHED",v,fp,changed);
+        assertNotEquals(first.claimedDigest(),conflict.claimedDigest());
+        assertThrows(SecurityException.class,()->service.publish(conflict));
+        assertThrows(SecurityException.class,()->service.publish(multi("multi",3,"PUBLISHED",v,fp,times)));
+        assertThrows(SecurityException.class,()->application(otherTenant,carrier).publish(first));
+        assertThrows(SecurityException.class,()->application(tenant,otherCarrier).publish(first));
+
+        var ad=service.select("multi",DATE,a,d);
+        var bc=service.select("multi",DATE,b,c);
+        var bd=service.select("multi",DATE,b,d);
+        assertSegment(ad,a,d,LocalTime.of(8,0),LocalTime.of(8,23),12000);
+        assertSegment(service.select("multi",DATE,a,c),a,c,LocalTime.of(8,0),LocalTime.of(8,15),8500);
+        assertSegment(bc,b,c,LocalTime.of(8,6),LocalTime.of(8,15),5500);
+        assertSegment(bd,b,d,LocalTime.of(8,6),LocalTime.of(8,23),9000);
+        assertNotEquals(ad,bd);
+        assertNotEquals(bc,bd);
+        for(var trip:List.of(ad,bc,bd)) {
+            assertEquals(ad.tripId(),trip.tripId());
+            assertEquals(receipt.revisionId(),trip.revisionId());
+            assertEquals(receipt.receiptId(),trip.receiptId());
+            assertEquals(v,trip.patternVersionId());
+            assertEquals(fp,trip.fingerprint());
+            assertEquals(carrier,trip.plannedCarrierId());
+            assertEquals("SYNTHETIC-EVIDENCE",trip.carrierEvidence());
+            assertEquals(first.claimedDigest(),trip.sourceDigest());
+        }
+        assertNotEquals(ad.tripId(),service.select("multi",DATE.plusDays(1),a,d).tripId());
+        // C: высадка разрешена, посадка запрещена. B: посадка разрешена, высадка запрещена.
+        for(var pair:List.of(List.of(d,a),List.of(b,b),List.of(boarding,d),List.of(a,UUID.randomUUID()),
+                List.of(c,d),List.of(a,b))) {
+            assertThrows(SecurityException.class,()->service.select("multi",DATE,pair.get(0),pair.get(1)));
+        }
+        assertThrows(SecurityException.class,()->service.select("multi",DATE.plusDays(2),a,d));
+        assertThrows(SecurityException.class,()->application(otherTenant,carrier).select("multi",DATE,a,d));
+        assertThrows(SecurityException.class,()->application(tenant,otherCarrier).select("multi",DATE,a,d));
+
+        // Существующий B-02 trigger прерывает запись receipt после всех четырёх остановок.
+        assertThrows(RuntimeException.class,()->service.publish(multi("rollback-only",1,"PUBLISHED",v,fp,times)));
+        assertEquals(revisions+1,count("suburban_schedule_revision"));
+        assertEquals(stops+4,count("suburban_schedule_stop"));
+        assertEquals(receipts+1,count("suburban_schedule_receipt"));
+
+        var revised=service.publish(multi("multi",2,"PUBLISHED",v,fp,changed));
+        assertNotEquals(receipt.revisionId(),revised.revisionId());
+        assertNotEquals(ad.tripId(),service.select("multi",DATE,a,d).tripId());
+        assertEquals(LocalTime.of(8,7),service.select("multi",DATE,b,d).departure());
+        assertThrows(SecurityException.class,()->service.publish(first));
+        var cancellation=multi("multi",3,"CANCELLED",v,fp,changed);
+        var cancelled=service.publish(cancellation);
+        assertEquals(cancelled,service.publish(cancellation));
+        assertThrows(SecurityException.class,()->service.select("multi",DATE,a,d));
+        assertEquals(revisions+3,count("suburban_schedule_revision"));
+        assertEquals(stops+12,count("suburban_schedule_stop"));
+        assertEquals(receipts+3,count("suburban_schedule_receipt"));
+        assertEquals(receipt.digest(),jdbc.queryForObject(
+            "SELECT source_digest FROM suburban_schedule_receipt WHERE id=?",String.class,receipt.receiptId()));
+        assertEquals(LocalTime.of(8,6),jdbc.queryForObject(
+            "SELECT departure_time FROM suburban_schedule_stop WHERE revision_id=? AND occurrence_id=?",
+            (rs,n)->rs.getObject(1,LocalTime.class),receipt.revisionId(),b));
+        assertThrows(org.springframework.dao.DataAccessException.class,()->jdbc.update(
+            "UPDATE suburban_schedule_stop SET departure_time='09:00' WHERE revision_id=? AND occurrence_id=?",
+            receipt.revisionId(),b));
+
+        // Искусственный неполный снимок через JDBC: read не должен выбирать даже A→D.
+        UUID partial=UUID.randomUUID();
+        jdbc.update("INSERT INTO suburban_schedule_revision(id,tenant_id,source_namespace,schedule_key,"+
+            "source_revision,source_digest,pattern_version_id,pattern_fingerprint,planned_carrier_id,"+
+            "carrier_evidence_reference,template_key,valid_from,valid_until,timezone,state) "+
+            "SELECT ?,tenant_id,source_namespace,'partial-read',1,source_digest,pattern_version_id,"+
+            "pattern_fingerprint,planned_carrier_id,carrier_evidence_reference,template_key,valid_from,"+
+            "valid_until,timezone,state FROM suburban_schedule_revision WHERE id=?",partial,receipt.revisionId());
+        jdbc.update("INSERT INTO suburban_schedule_stop(revision_id,occurrence_id,sequence_number,arrival_time,departure_time) "+
+            "SELECT ?,occurrence_id,sequence_number,arrival_time,departure_time FROM suburban_schedule_stop "+
+            "WHERE revision_id=? AND occurrence_id<>?",partial,receipt.revisionId(),b);
+        jdbc.update("INSERT INTO suburban_schedule_receipt(id,revision_id,source_digest) VALUES(?,?,?)",
+            UUID.randomUUID(),partial,receipt.digest());
+        assertThrows(SecurityException.class,()->service.select("partial-read",DATE,a,d));
     }
 }

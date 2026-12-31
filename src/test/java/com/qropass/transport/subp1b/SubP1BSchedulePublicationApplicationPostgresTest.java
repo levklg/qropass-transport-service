@@ -8,6 +8,15 @@ import com.qropass.transport.schedulepublication.SchedulePublicationApplicationS
 import com.qropass.transport.schedulepublication.TrustedScheduleAuthority;
 import com.qropass.transport.service.TransportPublicationService;
 import java.nio.charset.StandardCharsets;
+import com.qropass.transport.schedulepublication.ScheduleConsumerReadService;
+import com.qropass.transport.schedulepublication.TrustedScheduleReadAuthority;
+import com.qropass.transport.schedulepublication.TrustedScheduleReadAuthority.Grant;
+import com.qropass.transport.schedulepublication.TrustedScheduleReadAuthority.ReaderScope;
+import com.qropass.transport.schedulepublication.TrustedScheduleReadAuthority.Operation;
+import java.time.Clock;
+import java.time.ZoneOffset;
+import java.util.Set;
+import java.util.concurrent.atomic.AtomicInteger;
 import java.time.LocalDate;
 import java.time.LocalTime;
 import java.time.Instant;
@@ -45,6 +54,10 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
     private final UUID tenant=UUID.randomUUID(), otherTenant=UUID.randomUUID();
     private final UUID carrier=UUID.randomUUID(), otherCarrier=UUID.randomUUID();
     private final UUID route=UUID.randomUUID(), pattern=UUID.randomUUID(), version=UUID.randomUUID();
+    private final UUID direction=UUID.randomUUID(), assignmentId=UUID.randomUUID();
+    private UUID multiVersion;
+    private String multiFingerprint;
+    private List<StopTime> multiTimes;
     private final UUID boarding=UUID.randomUUID(), alighting=UUID.randomUUID();
     private static final String SOURCE="SYNTHETIC-TRANSCOM";
     private static final LocalDate DATE=LocalDate.of(2027,1,15);
@@ -69,7 +82,7 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
     }
 
     private void seedCatalog() {
-        UUID direction=UUID.randomUUID(),a=UUID.randomUUID(),b=UUID.randomUUID(),assignment=UUID.randomUUID();
+        UUID a=UUID.randomUUID(),b=UUID.randomUUID();
         jdbc.update("INSERT INTO legal_entity(id,legal_name,status) VALUES(?,'SYNTHETIC CARRIER','ACTIVE')",carrier);
         jdbc.update("INSERT INTO legal_entity(id,legal_name,status) VALUES(?,'SYNTHETIC OTHER','ACTIVE')",otherCarrier);
         jdbc.update("INSERT INTO route(id,route_number) VALUES(?,'SUB-B02')",route);
@@ -77,7 +90,7 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
         jdbc.update("INSERT INTO route_pattern(id,direction_id,pattern_code) VALUES(?,?,'MAIN')",pattern,direction);
         jdbc.update("INSERT INTO operator_assignment(id,route_id,legal_entity_id,role,status,valid_from,evidence_reference) " +
             "VALUES(?,?,?,'CARRIER','VERIFIED',?,'SYNTHETIC-EVIDENCE')",
-            assignment,route,carrier,java.sql.Timestamp.from(Instant.parse("2026-01-01T00:00:00Z")));
+            assignmentId,route,carrier,java.sql.Timestamp.from(Instant.parse("2026-01-01T00:00:00Z")));
         jdbc.update("INSERT INTO route_pattern_version(id,pattern_id,legal_entity_id,version_number,status,effective_from) " +
             "VALUES (?,?,?,1,'DRAFT',?)",version,pattern,carrier,
             java.sql.Timestamp.from(Instant.parse("2027-01-01T00:00:00Z")));
@@ -193,6 +206,7 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
             "UPDATE suburban_schedule_revision SET state='CANCELLED' WHERE id=?",receipt.revisionId()));
         multiStopScenario(service);
         persistedTwoStopScenarios(service,fingerprint);
+        consumerScenarios(service,fingerprint);
     }
 
     private void assertLegacyDigest() {
@@ -255,6 +269,7 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
             new StopTime(b,LocalTime.of(8,5),LocalTime.of(8,6)),
             new StopTime(c,LocalTime.of(8,15),LocalTime.of(8,16)),
             new StopTime(d,LocalTime.of(8,23),null));
+        multiVersion=v; multiFingerprint=fp; multiTimes=times;
         var first=multi("multi",1,"PUBLISHED",v,fp,times);
         long revisions=count("suburban_schedule_revision");
         long stops=count("suburban_schedule_stop");
@@ -405,7 +420,7 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
             "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             revisionId,request.claimedTenant(),request.claimedSource(),request.scheduleKey(),request.sourceRevision(),
             request.claimedDigest(),request.patternVersionId(),request.patternFingerprint(),request.claimedCarrier(),
-            "SYNTHETIC-EVIDENCE",storedTemplate,request.validFrom(),request.validUntil(),request.timezone(),
+            request.claimedCarrier().equals(otherCarrier)?"OTHER-EVIDENCE":"SYNTHETIC-EVIDENCE",storedTemplate,request.validFrom(),request.validUntil(),request.timezone(),
             request.state(),predecessor);
         for(int i=0;i<storedTimes.size();i++) {
             StopTime t=storedTimes.get(i);
@@ -470,4 +485,211 @@ class SubP1BSchedulePublicationApplicationPostgresTest {
         assertNotEquals(wrong.claimedDigest(),modern.claimedDigest());
         assertStoredDenial(service,wrong,boarding,alighting,"Квитанция не доказана");
     }
+
+    private static final Instant READER_NOW=Instant.parse("2027-01-14T12:00:00Z");
+    private static final Clock READER_CLOCK=Clock.fixed(READER_NOW,ZoneOffset.UTC);
+
+    private ScheduleConsumerReadService reader(Set<Grant> grants,Set<Operation> operations) {
+        return reader(()->new ReaderScope(true,false,READER_NOW.minusSeconds(60),READER_NOW.plusSeconds(60),operations,grants));
+    }
+
+    private ScheduleConsumerReadService reader(TrustedScheduleReadAuthority authority) {
+        return new ScheduleConsumerReadService(jdbc,manager,authority,READER_CLOCK);
+    }
+
+    private ScheduleConsumerReadService.DatedTrip findTrip(ScheduleConsumerReadService reader,String key) {
+        return reader.discover(route,direction,DATE).stream().filter(t->key.equals(t.scheduleKey())).findFirst().orElseThrow();
+    }
+
+    private void consumerScenarios(SchedulePublicationApplicationService publisher,String fp) {
+        Grant main=new Grant(tenant,SOURCE,carrier,route,direction);
+        Set<Operation> both=Set.of(Operation.DISCOVER,Operation.SELECT);
+        ScheduleConsumerReadService reader=reader(Set.of(main),both);
+        UUID a=multiTimes.get(0).occurrenceId(),b=multiTimes.get(1).occurrenceId();
+        UUID c=multiTimes.get(2).occurrenceId(),d=multiTimes.get(3).occurrenceId();
+        var original=multi("b05-discovery",1,"PUBLISHED",multiVersion,multiFingerprint,multiTimes);
+        var receipt=publisher.publish(original);
+        var oldTrip=publisher.select(original.scheduleKey(),DATE,a,d);
+        var legacy=schedule("b05-legacy",1,"PUBLISHED",fp,tenant,carrier,boarding);
+        publisher.publish(legacy);
+
+        // Независимое чтение не вызывает запрещающую authority издателя.
+        AtomicInteger publisherCalls=new AtomicInteger();
+        var forbiddenPublisher=new SchedulePublicationApplicationService(jdbc,new TransactionTemplate(manager),
+            existingPublisher,()->{ publisherCalls.incrementAndGet(); throw new SecurityException("Издатель запрещён"); });
+        assertThrows(SecurityException.class,()->forbiddenPublisher.select(original.scheduleKey(),DATE,a,d));
+        var before=storedCounts();
+        var found=findTrip(reader,original.scheduleKey());
+        assertEquals(1,publisherCalls.get());
+        assertEquals(found,findTrip(reader,original.scheduleKey()));
+        // Даже внутри обычной транзакции чтение обязано открыть собственный проверенный snapshot.
+        assertEquals(found,new TransactionTemplate(manager).execute(status->findTrip(reader,original.scheduleKey())));
+        assertEquals(oldTrip.tripId(),found.tripId());
+        assertEquals(receipt.receiptId(),found.publication().receiptId());
+        assertEquals(receipt.digest(),found.publication().sourceDigest());
+        assertEquals("QRP-SUB-P1-B03-1",found.publication().digestProfile());
+        assertEquals(List.of(a,b,c,d),found.occurrences().stream().map(ScheduleConsumerReadService.Occurrence::occurrenceId).toList());
+        assertEquals(List.of(0L,3000L,8500L,12000L),found.occurrences().stream().map(ScheduleConsumerReadService.Occurrence::cumulativeMeters).toList());
+        var ad=reader.select(route,direction,DATE,found.tripSelectionRef(),a,d);
+        var bc=reader.select(route,direction,DATE,found.tripSelectionRef(),b,c);
+        assertEquals(12000L,ad.distanceMeters()); assertEquals(5500L,bc.distanceMeters());
+        assertEquals(1,ad.boarding().order()); assertEquals(4,ad.alighting().order());
+        assertEquals(2,bc.boarding().order()); assertEquals(3,bc.alighting().order());
+        assertEquals(LocalTime.of(8,6),bc.boarding().departure());
+        assertEquals(LocalTime.of(8,15),bc.alighting().arrival());
+        assertEquals(found,bc.trip()); assertNotEquals(ad,bc);
+        assertEquals(route,found.scope().routeId()); assertEquals(direction,found.scope().directionId());
+        assertEquals(pattern,found.scope().patternId()); assertEquals(multiVersion,found.scope().patternVersionId());
+        assertEquals(tenant,found.scope().tenantId()); assertEquals(SOURCE,found.scope().sourceNamespace());
+        assertEquals(carrier,found.scope().carrierId());
+        assertEquals(assignmentId,ad.assignment().id()); assertEquals("SYNTHETIC-EVIDENCE",ad.assignment().evidenceRef());
+        assertEquals(Instant.parse("2026-01-01T00:00:00Z"),ad.assignment().validity().from());
+        assertNull(ad.assignment().validity().until()); assertNull(found.catalogueValidity().until());
+        assertEquals("QRP-SUB-P1-B02-1",findTrip(reader,legacy.scheduleKey()).publication().digestProfile());
+        var modernTwo=findTrip(reader,"b04-modern-two");
+        assertEquals("QRP-SUB-P1-B03-1",modernTwo.publication().digestProfile());
+        assertEquals(1500L,reader.select(route,direction,DATE,modernTwo.tripSelectionRef(),boarding,alighting).distanceMeters());
+        var discovery=reader.discover(route,direction,DATE);
+        assertEquals(discovery,reader.discover(route,direction,DATE));
+        assertTrue(discovery.stream().noneMatch(t->Set.of("multi","schedule-01","partial-read","b04-multi-time",
+            "b04-legacy-time","b04-header","b04-no-receipt","b04-receipt-mismatch").contains(t.scheduleKey())));
+        assertTrue(reader.discover(route,direction,DATE.plusDays(2)).isEmpty());
+        assertEquals(before,storedCounts());
+
+        // Отдельные полномочия, отсутствие разрешения на операцию и исключение провайдера.
+        for(var denied:List.of(reader(()->null),reader(()->{throw new IllegalStateException("Нет authority");}),
+                reader(()->new ReaderScope(false,false,READER_NOW.minusSeconds(1),READER_NOW.plusSeconds(1),both,Set.of(main))),
+                reader(()->new ReaderScope(true,true,READER_NOW.minusSeconds(1),READER_NOW.plusSeconds(1),both,Set.of(main))),
+                reader(()->new ReaderScope(true,false,READER_NOW.minusSeconds(2),READER_NOW,both,Set.of(main))),
+                reader(()->new ReaderScope(true,false,READER_NOW.plusSeconds(1),READER_NOW.plusSeconds(2),both,Set.of(main))),
+                reader(Set.of(),both),reader(Set.of(new Grant(tenant,"*",carrier,route,direction)),both))) {
+            assertThrows(SecurityException.class,()->denied.discover(route,direction,DATE));
+            assertThrows(SecurityException.class,()->denied.select(route,direction,DATE,found.tripSelectionRef(),a,d));
+        }
+        assertThrows(SecurityException.class,()->reader(Set.of(main),Set.of(Operation.SELECT)).discover(route,direction,DATE));
+        assertThrows(SecurityException.class,()->reader(Set.of(main),Set.of(Operation.DISCOVER)).select(route,direction,DATE,found.tripSelectionRef(),a,d));
+        for(Grant inaccessible:List.of(new Grant(otherTenant,SOURCE,carrier,route,direction),
+                new Grant(tenant,"OTHER-SOURCE",carrier,route,direction),
+                new Grant(tenant,SOURCE,otherCarrier,route,direction))) {
+            var restricted=reader(Set.of(inaccessible),both);
+            assertTrue(restricted.discover(route,direction,DATE).isEmpty());
+            assertThrows(SecurityException.class,()->restricted.select(route,direction,DATE,found.tripSelectionRef(),a,d));
+        }
+        assertThrows(SecurityException.class,()->reader.discover(UUID.randomUUID(),direction,DATE));
+        assertThrows(SecurityException.class,()->reader.discover(route,UUID.randomUUID(),DATE));
+        assertThrows(SecurityException.class,()->reader.select(route,direction,DATE.plusDays(1),found.tripSelectionRef(),a,d));
+        assertThrows(SecurityException.class,()->reader.select(route,UUID.randomUUID(),DATE,found.tripSelectionRef(),a,d));
+        assertThrows(SecurityException.class,()->reader.select(UUID.randomUUID(),direction,DATE,found.tripSelectionRef(),a,d));
+        assertThrows(SecurityException.class,()->reader.select(route,direction,DATE,"invalid-ref",a,d));
+        for(var pair:List.of(List.of(d,a),List.of(a,a),List.of(c,d),List.of(a,b),List.of(boarding,d)))
+            assertThrows(SecurityException.class,()->reader.select(route,direction,DATE,found.tripSelectionRef(),pair.get(0),pair.get(1)));
+        assertEquals(before,storedCounts());
+        assertEquals(1,publisherCalls.get());
+
+        // Новая ревизия заменяет ссылку, отмена не открывает старую ревизию.
+        var next=multi(original.scheduleKey(),2,"PUBLISHED",multiVersion,multiFingerprint,multiTimes);
+        publisher.publish(next);
+        var latest=findTrip(reader,original.scheduleKey());
+        assertNotEquals(found.tripSelectionRef(),latest.tripSelectionRef());
+        assertThrows(SecurityException.class,()->reader.select(route,direction,DATE,found.tripSelectionRef(),a,d));
+        publisher.publish(multi(original.scheduleKey(),3,"CANCELLED",multiVersion,multiFingerprint,multiTimes));
+        assertThrows(SecurityException.class,()->reader.select(route,direction,DATE,latest.tripSelectionRef(),a,d));
+        assertTrue(reader.discover(route,direction,DATE).stream().noneMatch(t->original.scheduleKey().equals(t.scheduleKey())));
+
+        // Новая ревизия вне выбранной даты не возвращает предыдущую подходящую.
+        var dated=multi("b05-shift-date",1,"PUBLISHED",multiVersion,multiFingerprint,multiTimes);
+        var datedReceipt=publisher.publish(dated);
+        var datedTrip=findTrip(reader,dated.scheduleKey());
+        var shiftedUnsigned=new PublishedSchedule(tenant,SOURCE,carrier,dated.scheduleKey(),2,null,multiVersion,multiFingerprint,
+            dated.templateKey(),DATE.plusDays(3),DATE.plusDays(5),dated.timezone(),dated.state(),multiTimes);
+        var shifted=new PublishedSchedule(tenant,SOURCE,carrier,dated.scheduleKey(),2,
+            SchedulePublicationApplicationService.digest(shiftedUnsigned),multiVersion,multiFingerprint,dated.templateKey(),
+            shiftedUnsigned.validFrom(),shiftedUnsigned.validUntil(),dated.timezone(),dated.state(),multiTimes);
+        insertStored(shifted,multiTimes,shifted.templateKey(),shifted.claimedDigest(),datedReceipt.revisionId());
+        assertTrue(reader.discover(route,direction,DATE).stream().noneMatch(t->dated.scheduleKey().equals(t.scheduleKey())));
+        assertThrows(SecurityException.class,()->reader.select(route,direction,DATE,datedTrip.tripSelectionRef(),a,d));
+
+        // Полная повреждённая latest: прежний исправный ref недействителен, новый ref-подстановка также отклоняется verifier.
+        var good=multi("b05-corrupt",1,"PUBLISHED",multiVersion,multiFingerprint,multiTimes);
+        var goodReceipt=publisher.publish(good);
+        var goodTrip=findTrip(reader,good.scheduleKey());
+        var bad=multi(good.scheduleKey(),2,"PUBLISHED",multiVersion,multiFingerprint,multiTimes);
+        var changed=new ArrayList<>(multiTimes);
+        changed.set(1,new StopTime(b,LocalTime.of(8,5),LocalTime.of(8,7)));
+        var badReceipt=insertStored(bad,changed,bad.templateKey(),bad.claimedDigest(),goodReceipt.revisionId());
+        assertTrue(reader.discover(route,direction,DATE).stream().noneMatch(t->good.scheduleKey().equals(t.scheduleKey())));
+        assertThrows(SecurityException.class,()->reader.select(route,direction,DATE,goodTrip.tripSelectionRef(),a,d));
+        String badRef=goodTrip.tripSelectionRef().replace(goodReceipt.revisionId().toString(),badReceipt.revisionId().toString());
+        assertEquals("Сохранённое содержимое не соответствует единственному digest",assertThrows(SecurityException.class,
+            ()->reader.select(route,direction,DATE,badRef,a,d)).getMessage());
+        assertStoredDenial(publisher,bad,a,d,"Сохранённое содержимое не соответствует единственному digest");
+
+        // Другой перевозчик на том же route/direction разрешён существующей моделью V1/V2.
+        UUID otherVersion=UUID.randomUUID(),otherA=UUID.randomUUID(),otherD=UUID.randomUUID(),otherAssignment=UUID.randomUUID();
+        UUID stopA=UUID.randomUUID(),stopD=UUID.randomUUID();
+        jdbc.update("INSERT INTO operator_assignment(id,route_id,legal_entity_id,role,status,valid_from,evidence_reference) "+
+            "VALUES(?,?,?,'CARRIER','VERIFIED',?,'OTHER-EVIDENCE')",otherAssignment,route,otherCarrier,
+            java.sql.Timestamp.from(Instant.parse("2026-01-01T00:00:00Z")));
+        Instant otherEnd=Instant.parse("2027-01-17T00:00:00Z");
+        jdbc.update("INSERT INTO route_pattern_version(id,pattern_id,legal_entity_id,version_number,status,effective_from,effective_until) "+
+            "VALUES(?,?,?,4,'DRAFT',?,?)",otherVersion,pattern,otherCarrier,java.sql.Timestamp.from(Instant.parse("2027-01-01T00:00:00Z")),
+            java.sql.Timestamp.from(otherEnd));
+        jdbc.update("INSERT INTO stop(id,canonical_name) VALUES(?,'OTHER-A'),(?,'OTHER-D')",stopA,stopD);
+        jdbc.update("INSERT INTO stop_occurrence(id,pattern_version_id,stop_id,sequence_number,pickup_allowed,dropoff_allowed,distance_meters) "+
+            "VALUES(?,?,?,1,true,false,0),(?,?,?,2,false,true,4000)",otherA,otherVersion,stopA,otherD,otherVersion,stopD);
+        String otherFp=existingPublisher.publish(otherVersion);
+        var otherTimes=List.of(new StopTime(otherA,null,LocalTime.of(8,0)),new StopTime(otherD,LocalTime.of(8,12),null));
+        var unsigned=new PublishedSchedule(tenant,SOURCE,otherCarrier,"b05-other",1,null,otherVersion,otherFp,"other-01",
+            DATE.minusDays(1),DATE.plusDays(2),"Europe/Prague","PUBLISHED",otherTimes);
+        var otherRequest=new PublishedSchedule(tenant,SOURCE,otherCarrier,unsigned.scheduleKey(),1,
+            SchedulePublicationApplicationService.digest(unsigned),otherVersion,otherFp,"other-01",
+            unsigned.validFrom(),unsigned.validUntil(),unsigned.timezone(),unsigned.state(),otherTimes);
+        application(tenant,otherCarrier).publish(otherRequest);
+        var all=reader(Set.of(main,new Grant(tenant,SOURCE,otherCarrier,route,direction)),both);
+        var other=findTrip(all,otherRequest.scheduleKey());
+        assertTrue(all.discover(route,direction,DATE).stream().anyMatch(t->carrier.equals(t.scope().carrierId())));
+        assertEquals(otherCarrier,other.scope().carrierId());
+        assertEquals(otherEnd,other.catalogueValidity().until());
+        // Полный корректный digest, но дата рейса за пределами действующей версии каталога.
+        var outUnsigned=new PublishedSchedule(tenant,SOURCE,otherCarrier,"b05-catalogue-out",1,null,otherVersion,otherFp,"other-01",
+            DATE.plusDays(3),DATE.plusDays(5),"Europe/Prague","PUBLISHED",otherTimes);
+        var out=new PublishedSchedule(tenant,SOURCE,otherCarrier,outUnsigned.scheduleKey(),1,
+            SchedulePublicationApplicationService.digest(outUnsigned),otherVersion,otherFp,"other-01",
+            outUnsigned.validFrom(),outUnsigned.validUntil(),outUnsigned.timezone(),outUnsigned.state(),otherTimes);
+        insertStored(out,otherTimes,out.templateKey(),out.claimedDigest(),null);
+        assertTrue(all.discover(route,direction,DATE.plusDays(3)).stream().noneMatch(t->out.scheduleKey().equals(t.scheduleKey())));
+        assertEquals(otherAssignment,all.select(route,direction,DATE,other.tripSelectionRef(),otherA,otherD).assignment().id());
+        assertThrows(SecurityException.class,()->reader.select(route,direction,DATE,other.tripSelectionRef(),otherA,otherD));
+
+        // Синтетическая latest с иной областью перевозчика: не возвращать прежний разрешённый ряд.
+        var carrierOld=multi("b05-forbidden-latest",1,"PUBLISHED",multiVersion,multiFingerprint,multiTimes);
+        var carrierOldReceipt=publisher.publish(carrierOld);
+        var carrierOldTrip=findTrip(reader,carrierOld.scheduleKey());
+        var forbiddenUnsigned=new PublishedSchedule(tenant,SOURCE,otherCarrier,carrierOld.scheduleKey(),2,null,
+            otherVersion,otherFp,"other-01",otherRequest.validFrom(),otherRequest.validUntil(),
+            otherRequest.timezone(),otherRequest.state(),otherTimes);
+        var forbiddenLatest=new PublishedSchedule(tenant,SOURCE,otherCarrier,carrierOld.scheduleKey(),2,
+            SchedulePublicationApplicationService.digest(forbiddenUnsigned),otherVersion,otherFp,"other-01",
+            forbiddenUnsigned.validFrom(),forbiddenUnsigned.validUntil(),forbiddenUnsigned.timezone(),forbiddenUnsigned.state(),otherTimes);
+        insertStored(forbiddenLatest,otherTimes,forbiddenLatest.templateKey(),forbiddenLatest.claimedDigest(),carrierOldReceipt.revisionId());
+        assertEquals(otherCarrier,findTrip(all,carrierOld.scheduleKey()).scope().carrierId());
+        assertTrue(reader.discover(route,direction,DATE).stream().noneMatch(t->carrierOld.scheduleKey().equals(t.scheduleKey())));
+        assertThrows(SecurityException.class,()->reader.select(route,direction,DATE,carrierOldTrip.tripSelectionRef(),a,d));
+
+        // Актуальное назначение: несовпадающее доказательство, отсутствие и неоднозначность.
+        jdbc.update("UPDATE operator_assignment SET evidence_reference='WRONG' WHERE id=?",otherAssignment);
+        assertThrows(SecurityException.class,()->all.select(route,direction,DATE,other.tripSelectionRef(),otherA,otherD));
+        jdbc.update("UPDATE operator_assignment SET evidence_reference='OTHER-EVIDENCE',status='DRAFT' WHERE id=?",otherAssignment);
+        assertThrows(SecurityException.class,()->all.select(route,direction,DATE,other.tripSelectionRef(),otherA,otherD));
+        jdbc.update("UPDATE operator_assignment SET status='VERIFIED',valid_until=? WHERE id=?",
+            java.sql.Timestamp.from(Instant.parse("2027-01-14T00:00:00Z")),otherAssignment);
+        assertThrows(SecurityException.class,()->all.select(route,direction,DATE,other.tripSelectionRef(),otherA,otherD));
+        jdbc.update("UPDATE operator_assignment SET valid_until=NULL WHERE id=?",otherAssignment);
+        jdbc.update("INSERT INTO operator_assignment(id,route_id,legal_entity_id,role,status,valid_from,evidence_reference) "+
+            "VALUES(?,?,?,'CARRIER','VERIFIED',?,'OTHER-EVIDENCE')",UUID.randomUUID(),route,otherCarrier,
+            java.sql.Timestamp.from(Instant.parse("2026-01-01T00:00:00Z")));
+        assertThrows(SecurityException.class,()->all.select(route,direction,DATE,other.tripSelectionRef(),otherA,otherD));
+        assertTrue(all.discover(route,direction,DATE).stream().noneMatch(t->otherCarrier.equals(t.scope().carrierId())));
+    }
+
 }
